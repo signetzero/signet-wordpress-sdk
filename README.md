@@ -130,3 +130,8 @@ Please report a weakness privately to security@signetzero.com, as [SECURITY.md](
 | 1.2.0 | `provenance()` and `masked_key()`; provenance shown on the settings page |
 | 1.1.0 | `activate()` refuses a 200 with no payload; `revalidate()` will not overwrite a license with a non-license |
 | 1.0.1 | `verify_signed()` hex guard and `catch ( Throwable )`: a mangled license row was fatal on hosts using the sodium polyfill |
+
+## Other languages
+
+Signet has SDKs for ten languages, all built on the same client spec: see
+[Signet SDKs](https://signetzero.com/docs/sdks/).
