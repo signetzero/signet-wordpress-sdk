@@ -1,6 +1,6 @@
 # Signet WordPress SDK
 
-One PHP file that adds Signet licensing to a WordPress plugin or theme: license activation, entitlement checks, a settings page and one-click updates for licensed sites.
+One PHP file that adds [Signet](https://signetzero.com/) licensing to a WordPress plugin or theme: license activation, entitlement checks, a settings page and one-click updates for licensed sites.
 
 **SDK version 1.3.15** (`SDK_VERSION` in the file). MIT License, see [LICENSE](LICENSE).
 
