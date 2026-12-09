@@ -45,7 +45,7 @@ class Signet_Client {
 	 * left some copies behind. A constant makes "which copies are stale?" a grep
 	 * instead of a diff.
 	 */
-	const SDK_VERSION = '1.3.15';
+	const SDK_VERSION = '1.3.16';
 
 	private $cfg;
 	private $option;
@@ -156,17 +156,43 @@ class Signet_Client {
 
 	/* ---- license state ---------------------------------------------------- */
 
+	/**
+	 * This site's licence identity: the host of the home address saved in
+	 * Settings > General, the same on every request.
+	 *
+	 * Not home_url(). WPML and Polylang, when each language has its own domain,
+	 * filter home_url() to the domain of the language being served. Until
+	 * 1.3.16 a translated domain therefore named a site the licence was never
+	 * activated for: the gate stayed closed there, and a background check that
+	 * happened to run on that domain heard "Instance not activated" and removed
+	 * the licence for the whole site. On a site without such a filter the saved
+	 * address has the host home_url() gave, so existing activations keep theirs.
+	 */
 	private function instance() {
+		return self::host( get_option( 'home' ) );
+	}
+
+	/** Whether a licence bound to this host belongs to this site. */
+	private function is_here( $instance ) {
+		// The served host too: a site whose filter changed the host when it was
+		// activated (before 1.3.16) holds its seat under that host.
+		return $instance === $this->instance() || $instance === self::host( home_url() );
+	}
+
+	/** The host the server holds this site's seat under, for every call that names the site. */
+	private function seat() {
+		$p = $this->license();
+		return $p ? $p['instance'] : $this->instance();
+	}
+
+	private static function host( $url ) {
 		/*
-		 * Left as parse_url on purpose. This host is the licence's instance
-		 * identity — the string the server has on file for every activated
-		 * site. home_url() is always absolute, so the version inconsistency
-		 * wp_parse_url() exists to smooth cannot arise here, and changing how
-		 * the identity is derived risks orphaning activations that already
-		 * exist for no benefit at all.
+		 * Left as parse_url on purpose: the result is the identity the server has
+		 * on file for every activated site, and both inputs are absolute URLs, so
+		 * the inconsistency wp_parse_url() exists to smooth cannot arise here.
 		 */
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- Identity string; must not change.
-		$host = strtolower( (string) parse_url( home_url(), PHP_URL_HOST ) );
+		$host = strtolower( (string) parse_url( (string) $url, PHP_URL_HOST ) );
 		return preg_replace( '/^www\./', '', $host );
 	}
 
@@ -204,7 +230,7 @@ class Signet_Client {
 		if ( self::verify_signed( $lic, $this->cfg['public_key'] ) ) {
 			$p = $lic['payload'];
 
-			if ( $p['product'] === $this->cfg['product'] && $p['instance'] === $this->instance() ) {
+			if ( $p['product'] === $this->cfg['product'] && $this->is_here( $p['instance'] ) ) {
 				$payload = $p;
 			}
 		}
@@ -265,7 +291,7 @@ class Signet_Client {
 		$body = array(
 			'license_key' => $key,
 			'product'     => $this->cfg['product'],
-			'instance'    => array( 'type' => 'domain', 'id' => home_url(), 'label' => get_bloginfo( 'name' ) ),
+			'instance'    => array( 'type' => 'domain', 'id' => $this->seat(), 'label' => get_bloginfo( 'name' ) ),
 		);
 
 		if ( '' !== $email ) {
@@ -332,7 +358,7 @@ class Signet_Client {
 		$p = $r['json']['license']['payload'];
 		if ( ! isset( $p['product'], $p['instance'] )
 			|| $p['product'] !== $this->cfg['product']
-			|| $p['instance'] !== $this->instance() ) {
+			|| ! $this->is_here( $p['instance'] ) ) {
 			return new WP_Error(
 				'signet_activate',
 				'The license returned does not match this product or this site.'
@@ -468,7 +494,7 @@ class Signet_Client {
 		return add_query_arg( array(
 			'product'  => $this->cfg['product'],
 			'channel'  => $this->cfg['channel'],
-			'instance' => $this->instance(),  // which site got it: the release's "downloaded by"
+			'instance' => $this->seat(),  // which site got it: the release's "downloaded by"
 		), $this->cfg['server'] . '/v1/update/download' );
 	}
 
@@ -561,7 +587,7 @@ class Signet_Client {
 			'product'  => $this->cfg['product'],
 			'version'  => $installed,
 			'channel'  => $this->cfg['channel'],
-			'instance' => $this->instance(),
+			'instance' => $this->seat(),
 		), $this->cfg['server'] . '/v1/update' );
 		// The key in a header, as for downloads: query strings end up in proxy logs.
 		$r    = wp_remote_get( $url, array(

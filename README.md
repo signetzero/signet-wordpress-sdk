@@ -2,7 +2,7 @@
 
 One PHP file that adds [Signet](https://signetzero.com/) licensing to a WordPress plugin or theme: license activation, entitlement checks, a settings page and one-click updates for licensed sites.
 
-**SDK version 1.3.15** (`SDK_VERSION` in the file). MIT License, see [LICENSE](LICENSE).
+**SDK version 1.3.16** (`SDK_VERSION` in the file). MIT License, see [LICENSE](LICENSE).
 
 The full guide is at [signetzero.com/docs/sdks/wordpress-sdk](https://signetzero.com/docs/sdks/wordpress-sdk/), and [Add license checks to a WordPress plugin](https://signetzero.com/docs/sdks/add-license-checks-wordpress-plugin/) walks through a whole plugin.
 
@@ -111,6 +111,7 @@ Please report a weakness privately to security@signetzero.com, as [SECURITY.md](
 
 | Version | Change |
 |---|---|
+| 1.3.16 | Sites that give each language its own domain (WPML, Polylang) keep their license on every domain. The license is bound to the home address saved in Settings > General, not the address a page is served from, so a translated domain no longer reads as unlicensed and a background check that runs there no longer removes the license for the whole site; activations made before 1.3.16 keep working |
 | 1.3.15 | Comments only: the header example uses a placeholder server, and references to internal files and commands are gone. No product needs a new release for it |
 | 1.3.14 | The settings page shows "updates until" and "updates ended" for licenses whose date ends updates and not the plugin (plan option "After expiry"). Older copies show such a license as lifetime; both keep working |
 | 1.3.13 | The file states its license (MIT, Signet). A comment only: no product needs a new release for it |

@@ -26,7 +26,11 @@ $OPTS  = array();
 $TRANS = array();
 $HTTP  = null;
 
-function get_option( $k, $d = array() ) { global $OPTS; return $OPTS[ $k ] ?? $d; }
+// The saved home address (Settings > General) and the one home_url() serves; they
+// differ on a translated domain under WPML or Polylang.
+$HOME   = 'https://mysite.com';
+$SERVED = 'https://mysite.com';
+function get_option( $k, $d = array() ) { global $OPTS, $HOME; return $OPTS[ $k ] ?? ( 'home' === $k ? $HOME : $d ); }
 function update_option( $k, $v, $a = false ) { global $OPTS; $OPTS[ $k ] = $v; return true; }
 function delete_option( $k ) { global $OPTS; unset( $OPTS[ $k ] ); }
 function get_transient( $k ) { global $TRANS; return $TRANS[ $k ] ?? false; }
@@ -56,7 +60,7 @@ function is_admin() { return false; }
 $SCHEDULED = true;
 function wp_next_scheduled() { global $SCHEDULED; return $SCHEDULED ? time() + 99999 : false; }
 function wp_schedule_single_event() { global $SCHEDULED; $SCHEDULED = true; return true; }
-function home_url() { return 'https://mysite.com'; }
+function home_url() { return $GLOBALS['SERVED']; }
 function get_bloginfo( $s = '' ) { return 'My Site'; }
 function wp_clear_scheduled_hook() { global $SCHEDULED; $SCHEDULED = false; }
 /*
@@ -70,7 +74,8 @@ function wp_json_encode( $v ) { return json_encode( $v ); }
 function add_query_arg( $a, $u ) { return $u . '?' . http_build_query( $a ); }
 function is_wp_error( $t ) { return $t instanceof WP_Error; }
 function wp_remote_get( $u = '', $a = array() ) { global $HTTP, $GOT, $GOT_H; $GOT[] = $u; $GOT_H[] = $a['headers'] ?? array(); return $HTTP; }
-function wp_remote_post() { global $HTTP; return $HTTP; }
+$POSTED = array();
+function wp_remote_post( $u = '', $a = array() ) { global $HTTP, $POSTED; $POSTED[] = json_decode( $a['body'] ?? 'null', true ); return $HTTP; }
 function wp_remote_retrieve_response_code( $r ) { return $r['response']['code']; }
 function wp_remote_retrieve_body( $r ) { return $r['body']; }
 // package download: each call takes the next queued answer and records url + headers
@@ -521,6 +526,43 @@ $GLOBALS['SCHEDULED'] = false;
 make( '1.2.0', $our_pub )->revalidate();
 check( 'unrecognised 404 reschedules the check', true === $GLOBALS['SCHEDULED'] );
 $OPTS = array();
+
+echo "\ntranslated domains: WPML and Polylang give each language its own domain\n";
+// The site is mysite.com; its French pages are served from mysite.fr, where
+// home_url() says mysite.fr. Before 1.3.16 the gate closed there, and a check run
+// there asked about mysite.fr, heard "Instance not activated" and removed the licence.
+$SERVED = 'https://mysite.fr';
+$OPTS   = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333', 'license' => $genuine ) );
+check( 'licence holds on a translated domain', null !== make( '1.2.0', $our_pub )->license() );
+$POSTED = array();
+$answer( array( 'status' => 'ok', 'license' => $genuine ) );
+make( '1.2.0', $our_pub )->revalidate();
+check( 'check run there names the main domain', 'mysite.com' === ( $POSTED[0]['instance']['id'] ?? '' ) );
+$TRANS = array();
+$GOT   = array();
+make( '1.2.0', $our_pub )->inject_update( (object) array( 'response' => array(), 'no_update' => array() ) );
+check( 'update check there names the main domain', 1 === count( $GOT ) && str_contains( $GOT[0], 'instance=mysite.com' ) );
+$OPTS   = array();
+$POSTED = array();
+$answer( array( 'license' => $genuine ) );
+check( 'activating there binds the main domain', true === make( '1.2.0', $our_pub )->activate( 'AERY-11111-22222-33333' )
+	&& 'mysite.com' === ( $POSTED[0]['instance']['id'] ?? '' ) );
+// A site activated under a host its filter served keeps that seat, and the checks name it.
+$served_seat = $sign_payload( array( 'exp' => 4102444800, 'instance' => 'mysite.fr', 'product' => 'my-plugin' ), $ours );
+$OPTS        = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333', 'license' => $served_seat ) );
+check( 'an activation under the served host holds', null !== make( '1.2.0', $our_pub )->license() );
+$POSTED = array();
+$answer( array( 'status' => 'ok', 'license' => $served_seat ) );
+make( '1.2.0', $our_pub )->revalidate();
+check( 'and its check names that seat', 'mysite.fr' === ( $POSTED[0]['instance']['id'] ?? '' ) );
+// The binding still does its job: a copied database on another site stays locked.
+$HOME   = 'https://staging.mysite.com';
+$SERVED = 'https://staging.mysite.com';
+$OPTS   = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333', 'license' => $genuine ) );
+check( 'a copy on another site stays locked', null === make( '1.2.0', $our_pub )->license() );
+$HOME   = 'https://mysite.com';
+$SERVED = 'https://mysite.com';
+$OPTS   = array();
 
 echo "\ntranslation — a variable domain is invisible to extraction\n";
 $src = file_get_contents( __DIR__ . '/../class-signet-client.php' );
