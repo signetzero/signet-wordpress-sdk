@@ -45,7 +45,7 @@ class Signet_Client {
 	 * left some copies behind. A constant makes "which copies are stale?" a grep
 	 * instead of a diff.
 	 */
-	const SDK_VERSION = '1.3.17';
+	const SDK_VERSION = '1.3.18';
 
 	private $cfg;
 	private $option;
@@ -73,7 +73,7 @@ class Signet_Client {
 		$this->hook   = 'signet_validate_' . $cfg['product'];
 
 		add_action( $this->hook, array( $this, 'revalidate' ) );
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 		if ( ! empty( $state['key'] ) && ! wp_next_scheduled( $this->hook ) ) {
 			$this->schedule();
 		}
@@ -203,10 +203,40 @@ class Signet_Client {
 	 */
 	private $verified = null;
 
+	/**
+	 * The network search's answer for this request (see update_identity()).
+	 *
+	 * @var array<int,array|null> By blog id.
+	 */
+	private $identity = array();
+
+	/**
+	 * Update answers already fetched in this request, by transient key. A forced
+	 * "Check again" saves the update transient twice, and each save asked the
+	 * server again.
+	 *
+	 * @var array<string,mixed>
+	 */
+	private $fresh = array();
+
+	/**
+	 * The stored state: an array whose key is a string, or array().
+	 *
+	 * The SDK only ever writes that shape, but a bad import or a hand edit can
+	 * leave a serialized object or a non-string key in the row, and PHP 8 throws
+	 * a TypeError on either. A damaged row reads as "no licence".
+	 *
+	 * @return array
+	 */
+	private function state() {
+		$s = get_option( $this->option, array() );
+		return is_array( $s ) && isset( $s['key'] ) && is_string( $s['key'] ) ? $s : array();
+	}
+
 	/** Verified payload array, or null. Pure local check — no network, ever. */
 	public function license() {
-		$state = get_option( $this->option, array() );
-		$lic   = isset( $state['license'] ) ? $state['license'] : null;
+		$state = $this->state();
+		$lic   = isset( $state['license'] ) && is_array( $state['license'] ) ? $state['license'] : null;
 
 		if ( ! $lic ) {
 			return null;
@@ -414,19 +444,97 @@ class Signet_Client {
 			),
 			false
 		);
-		delete_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
+		delete_site_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
+		$this->forget();
 		$this->schedule();
 		return true;
 	}
 
 	public function deactivate() {
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 		if ( ! empty( $state['key'] ) ) {
 			// Best-effort: a failed call must not block local deactivation.
 			$this->api( '/v1/deactivate', $this->req_body( $state['key'], $this->stored_email() ) );
 		}
 		delete_option( $this->option );
 		wp_clear_scheduled_hook( $this->hook );
+		delete_site_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
+		$this->forget();
+	}
+
+	/** Drops what this request remembered about the licence and update answers. */
+	private function forget() {
+		$this->identity = array();
+		$this->fresh    = array();
+	}
+
+	/**
+	 * The key and seat that update checks and downloads speak for.
+	 *
+	 * This site's own when it holds an active licence. On multisite, WordPress
+	 * keeps one update list for the whole network and usually builds it as the
+	 * main site, so a network whose main site is unlicensed was never offered
+	 * updates, even with licensed subsites. There it falls back to a site in
+	 * the network that holds an active licence for this product, preferring
+	 * one that still gets updates, and asks with that site's key and seat.
+	 * Archived, spam and deleted sites are skipped: nobody visits them, so
+	 * their licence is never re-checked. Only update checks and downloads come
+	 * here, never a page render.
+	 *
+	 * @return array{key:string,seat:string}|null
+	 */
+	private function update_identity() {
+		$own = $this->own_identity();
+		if ( ( $own && $own['updates'] ) || ! function_exists( 'is_multisite' ) || ! is_multisite() || ! function_exists( 'get_sites' ) ) {
+			return $own;
+		}
+		$me = (int) get_current_blog_id();
+		if ( array_key_exists( $me, $this->identity ) ) {
+			return $this->identity[ $me ];  // the network search runs once per request and site
+		}
+		$best  = $own;
+		$sites = get_sites( array(
+			'fields'   => 'ids',
+			'number'   => 100,  // ponytail: a larger network licenses its main site or one of the first 100
+			'archived' => 0,
+			'spam'     => 0,
+			'deleted'  => 0,
+		) );
+		foreach ( $sites as $blog ) {
+			if ( (int) $blog === $me ) {
+				continue;
+			}
+			switch_to_blog( $blog );
+			try {
+				$found = $this->own_identity();
+			} finally {
+				restore_current_blog();  // never leave WordPress on another site, whatever threw
+			}
+			if ( $found && ( $found['updates'] || ! $best ) ) {
+				$best = $found;
+				if ( $found['updates'] ) {
+					break;
+				}
+			}
+		}
+		$this->identity[ $me ] = $best;
+		return $best;
+	}
+
+	/** This site's key and seat when it holds an active licence (and whether it still gets updates), else null. */
+	private function own_identity() {
+		if ( ! $this->is_active() ) {
+			return null;
+		}
+		$p     = (array) $this->license();
+		$state = $this->state();
+		// Updates end at updates_until when the plan keeps the app running, else at expiry (grace keeps only the app).
+		$until = isset( $p['updates_until'] ) ? (int) $p['updates_until'] : ( empty( $p['expires_at'] ) ? 0 : (int) $p['expires_at'] );
+		return array(
+			'key'     => isset( $state['key'] ) ? $state['key'] : '',
+			'seat'    => $this->seat(),
+			'updates' => 0 === $until || $until >= time(),
+		);
 	}
 
 	/**
@@ -435,7 +543,7 @@ class Signet_Client {
 	 * @return string
 	 */
 	private function stored_email() {
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 
 		return isset( $state['email'] ) ? (string) $state['email'] : '';
 	}
@@ -443,12 +551,16 @@ class Signet_Client {
 	/**
 	 * Cron callback. Offline-first: network failure changes nothing.
 	 *
-	 * @return bool Whether the license server actually answered. The cron path
-	 *              ignores this; the manual "Refresh license" button needs it so
-	 *              it cannot report success after an unreachable server.
+	 * @return bool Whether the license server answered for certain: a licence
+	 *              this site verified (stored), or revoked, refunded or gone
+	 *              (removed). An unreachable server, a 429, a 200 that isn't
+	 *              JSON or an "ok" this site can't verify return false, change
+	 *              nothing, and retry in 6 hours. The cron path ignores this; a
+	 *              Refresh button needs it so it can't report success on those.
+	 *              Before 1.3.18 those last three returned true.
 	 */
 	public function revalidate() {
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 		if ( empty( $state['key'] ) ) {
 			return false;
 		}
@@ -490,14 +602,21 @@ class Signet_Client {
 				&& self::verify_signed( $r['json']['license'], $this->cfg['public_key'] ) ) {
 				$state['license'] = $r['json']['license']; // picks up renewals / tier changes
 				update_option( $this->option, $state, false );
+			} else {
+				$this->schedule( 6 * HOUR_IN_SECONDS ); // an "ok" without a licence we can verify is no answer
+				return false;
 			}
 		} elseif ( in_array( $status, array( 'revoked', 'refunded' ), true ) || 404 === $r['code'] ) {
 			unset( $state['license'] ); // definitive server answer (a 404 reaching here carries a known detail): no longer licensed here
 			update_option( $this->option, $state, false );
+		} else {
+			$this->schedule( 6 * HOUR_IN_SECONDS ); // a 429, a 200 that isn't JSON: no answer, keep working
+			return false;
 		}
 		// Entitlement to updates can change with the licence (a renewal restores
 		// it, a refund removes it), so the cached update answer is stale now.
-		delete_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
+		delete_site_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
+		$this->forget();
 		$this->schedule();
 		return true;
 	}
@@ -535,8 +654,14 @@ class Signet_Client {
 		return add_query_arg( array(
 			'product'  => $this->cfg['product'],
 			'channel'  => $this->cfg['channel'],
-			'instance' => $this->seat(),  // which site got it: the release's "downloaded by"
+			'instance' => $this->update_seat(),  // which site got it: the release's "downloaded by"
 		), $this->cfg['server'] . '/v1/update/download' );
+	}
+
+	/** The seat update checks and downloads name: the licensed site's (see update_identity()). */
+	private function update_seat() {
+		$id = $this->update_identity();
+		return $id ? $id['seat'] : $this->seat();
 	}
 
 	/**
@@ -550,17 +675,19 @@ class Signet_Client {
 	 * server only, never the storage host a redirect points at.
 	 */
 	public function download_package( $reply, $package, $upgrader = null ) {
-		$ours  = $this->cfg['server'] . '/v1/update/download?product=' . $this->cfg['product'] . '&';
-		$state = get_option( $this->option, array() );
-		if ( false !== $reply || ! is_string( $package ) || 0 !== strpos( $package, $ours ) || empty( $state['key'] ) ) {
+		$ours = $this->cfg['server'] . '/v1/update/download?product=' . $this->cfg['product'] . '&';
+		$id   = false !== $reply || ! is_string( $package ) || 0 !== strpos( $package, $ours ) ? null : $this->update_identity();
+		if ( ! $id ) {
 			return $reply;
 		}
 		if ( isset( $upgrader->skin ) ) {
 			$upgrader->skin->feedback( 'downloading_package', $package );  // WordPress's own line, safe to show now
 		}
 		$file    = wp_tempnam( $package );
-		$url     = $package;
-		$headers = array( 'X-License-Key' => $state['key'] );
+		// The package URL was built at the update check, maybe hours ago and for another
+		// site of the network; the seat it names must belong to the key sent now.
+		$url     = preg_replace( '/([?&]instance=)[^&]*/', '${1}' . rawurlencode( $id['seat'] ), $package );
+		$headers = array( 'X-License-Key' => $id['key'] );
 		for ( $hops = 0; $hops < 5; $hops++ ) {
 			$r    = wp_safe_remote_get( $url, array(
 				'timeout'     => 300,
@@ -617,32 +744,40 @@ class Signet_Client {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$force = ! empty( $_GET['force-check'] ) && current_user_can( 'update_plugins' );
 
+		$id   = $this->update_identity();
+		$fkey = $tkey . '|' . ( $id ? $id['seat'] : '' );
+		if ( array_key_exists( $fkey, $this->fresh ) ) {
+			return $this->fresh[ $fkey ];  // asked already in this request, forced or not
+		}
 		if ( ! $force ) {
-			$cached = get_transient( $tkey );
+			$cached = get_site_transient( $tkey );
 			if ( false !== $cached ) {
 				return $cached ? $cached : null;
 			}
 		}
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 		$url   = add_query_arg( array(
 			'product'  => $this->cfg['product'],
 			'version'  => $installed,
 			'channel'  => $this->cfg['channel'],
-			'instance' => $this->seat(),
+			'instance' => $id ? $id['seat'] : $this->seat(),
 		), $this->cfg['server'] . '/v1/update' );
 		// The key in a header, as for downloads: query strings end up in proxy logs.
 		$r    = wp_remote_get( $url, array(
 			'timeout' => 5,
-			'headers' => array( 'X-License-Key' => isset( $state['key'] ) ? $state['key'] : '' ),
+			'headers' => array( 'X-License-Key' => $id ? $id['key'] : ( isset( $state['key'] ) ? $state['key'] : '' ) ),
 		) );
 		$info = ( ! is_wp_error( $r ) && 200 === wp_remote_retrieve_response_code( $r ) )
 			? json_decode( wp_remote_retrieve_body( $r ), true ) : null;
-		set_transient( $tkey, $info ? $info : 0, 6 * HOUR_IN_SECONDS );
+		// Network-wide on multisite, like the update list it feeds: activating on a
+		// subsite must clear the answer the main site cached. One option on a single site.
+		set_site_transient( $tkey, $info ? $info : 0, 6 * HOUR_IN_SECONDS );
+		$this->fresh[ $fkey ] = $info;
 		return $info;
 	}
 
 	public function inject_update( $transient ) {
-		if ( ! is_object( $transient ) || ! $this->is_active() ) {
+		if ( ! is_object( $transient ) || ! $this->update_identity() ) {
 			return $transient;
 		}
 		$file = plugin_basename( $this->cfg['plugin_file'] );
@@ -828,7 +963,7 @@ class Signet_Client {
 
 	/** Licence key with the middle blanked — safe to show on screen or in a screenshot. */
 	public function masked_key() {
-		$state = get_option( $this->option, array() );
+		$state = $this->state();
 		$key   = isset( $state['key'] ) ? $state['key'] : '';
 		if ( strlen( $key ) < 12 ) {
 			return '';
@@ -858,19 +993,26 @@ class Signet_Client {
 				// server-side email verification would have broken every site
 				// using the bundled UI, needing exactly the client release that
 				// forwarding it was meant to avoid.
+				// The box no longer shows the stored key; left empty, it means that key.
+				$typed  = sanitize_text_field( wp_unslash( $_POST['signet_key'] ?? '' ) );
+				$stored = $this->state();
 				$r      = $this->activate(
-					sanitize_text_field( wp_unslash( $_POST['signet_key'] ?? '' ) ),
+					'' === $typed && isset( $stored['key'] ) ? $stored['key'] : $typed,
 					sanitize_email( wp_unslash( $_POST['signet_email'] ?? '' ) )
 				);
 				$notice = is_wp_error( $r )
 					? '<div class="notice notice-error"><p>' . esc_html( $r->get_error_message() ) . '</p></div>'
 					: '<div class="notice notice-success"><p>' . esc_html__( 'License activated.', 'signet-sdk' ) . '</p></div>';
+			} elseif ( 'refresh' === $_POST['signet_action'] ) {
+				$notice = $this->revalidate()
+					? '<div class="notice notice-success"><p>' . esc_html__( 'Checked with the license server.', 'signet-sdk' ) . '</p></div>'
+					: '<div class="notice notice-warning"><p>' . esc_html__( 'The license server gave no clear answer (unreachable or busy). Nothing changed; it will try again later.', 'signet-sdk' ) . '</p></div>';
 			} else {
 				$this->deactivate();
 				$notice = '<div class="notice notice-success"><p>' . esc_html__( 'License deactivated.', 'signet-sdk' ) . '</p></div>';
 			}
 		}
-		$state  = get_option( $this->option, array() );
+		$state  = $this->state();
 		$p      = $this->license();
 		if ( $p && $this->is_active() ) {
 			$until = isset( $p['updates_until'] ) ? (int) $p['updates_until'] : 0;
@@ -904,14 +1046,28 @@ class Signet_Client {
 			/* translators: %s: product name */
 			. esc_html( sprintf( __( '%s License', 'signet-sdk' ), $this->cfg['name'] ) ) . '</h1>' . $notice;
 		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Literals plus esc_html'd plan name.
-		echo '<p>' . esc_html__( 'Status:', 'signet-sdk' ) . ' <strong>' . $status . '</strong></p><form method="post">';
+		echo '<p>' . esc_html__( 'Status:', 'signet-sdk' ) . ' <strong>' . $status . '</strong></p>';
+		$masked = $this->masked_key();
+		if ( '' !== $masked ) {
+			echo '<p>' . esc_html__( 'Key:', 'signet-sdk' ) . ' <code>' . esc_html( $masked ) . '</code></p>';
+			// Asks the server now instead of at the next background check: picks up a
+			// renewal, an upgrade or a refund at once.
+			echo '<form method="post">';
+			wp_nonce_field( $this->option );
+			echo '<input type="hidden" name="signet_action" value="refresh">';
+			submit_button( esc_html__( 'Refresh', 'signet-sdk' ), 'secondary', 'signet_refresh', false );
+			echo '</form>';
+		}
+		echo '<form method="post">';
 		wp_nonce_field( $this->option );
 		if ( $p && $this->is_active() ) {
 			echo '<input type="hidden" name="signet_action" value="deactivate">';
 			submit_button( esc_html__( 'Deactivate', 'signet-sdk' ), 'secondary' );
 		} else {
-			echo '<p><input type="text" name="signet_key" class="regular-text" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" value="'
-				. esc_attr( isset( $state['key'] ) ? $state['key'] : '' ) . '"></p>';
+			// Never the full stored key: it would show in screenshots and support
+			// threads. Left empty, the box means the stored key (see above).
+			echo '<p><input type="text" name="signet_key" class="regular-text" placeholder="'
+				. esc_attr( '' !== $masked ? $masked : 'XXXXX-XXXXX-XXXXX-XXXXX-XXXXX' ) . '" value=""></p>';
 			// Optional, and only checked by the server when non-empty — an
 			// existing customer whose stored address differs is never locked out.
 			echo '<p><input type="email" name="signet_email" class="regular-text" placeholder="'

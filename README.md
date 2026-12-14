@@ -2,7 +2,7 @@
 
 One PHP file that adds [Signet](https://signetzero.com/) licensing to a WordPress plugin or theme: license activation, entitlement checks, a settings page and one-click updates for licensed sites.
 
-**SDK version 1.3.17** (`SDK_VERSION` in the file). MIT License, see [LICENSE](LICENSE).
+**SDK version 1.3.18** (`SDK_VERSION` in the file). MIT License, see [LICENSE](LICENSE).
 
 The full guide is at [signetzero.com/docs/sdks/wordpress-sdk](https://signetzero.com/docs/sdks/wordpress-sdk/), and [Add license checks to a WordPress plugin](https://signetzero.com/docs/sdks/add-license-checks-wordpress-plugin/) walks through a whole plugin.
 
@@ -111,6 +111,7 @@ Please report a weakness privately to security@signetzero.com, as [SECURITY.md](
 
 | Version | Change |
 |---|---|
+| 1.3.18 | The built-in license page shows the key masked and never in full (left empty, the Activate box means the stored key), and has a Refresh button that asks the server at once and says whether it answered. `revalidate()` now returns true only for a certain answer (a license this site verified, or revoked, refunded or gone); a 429, a 200 that isn't JSON or an "ok" this site can't verify return false and retry in 6 hours. A damaged option row (a serialized object, a non-string key or license) reads as no license instead of a PHP 8 TypeError. A forced "Check again" asks the server once per request instead of twice. On multisite, a network whose main site is unlicensed is offered updates when another site in it (the first 100 are searched) holds an active license, preferring one that still gets updates and skipping archived, spam and deleted sites; the check and the download use that site's key and seat. The cached update answer is network wide (a site transient), so activating on a subsite clears what the main site cached, and deactivating clears it too |
 | 1.3.17 | Faster license checks on hosts without the sodium PHP extension. A license that passed the full signature check is stored with a keyed checksum (field `mac` in the same `signet_<product>` option, an HMAC keyed by `AUTH_KEY` and `SECURE_AUTH_SALT` from wp-config.php), so later page loads compare a checksum in well under 1 ms instead of verifying the signature in pure PHP, which took 40 to 250 ms. A new or renewed license, changed salts or an edited row are verified in full once. Sites without both salts set keep verifying in full on every request. Nothing to change in the plugin |
 | 1.3.16 | Sites that give each language its own domain (WPML, Polylang) keep their license on every domain. The license is bound to the home address saved in Settings > General, not the address a page is served from, so a translated domain no longer reads as unlicensed and a background check that runs there no longer removes the license for the whole site; activations made before 1.3.16 keep working |
 | 1.3.15 | Comments only: the header example uses a placeholder server, and references to internal files and commands are gone. No product needs a new release for it |

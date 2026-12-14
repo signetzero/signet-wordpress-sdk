@@ -36,6 +36,9 @@ function delete_option( $k ) { global $OPTS; unset( $OPTS[ $k ] ); }
 function get_transient( $k ) { global $TRANS; return $TRANS[ $k ] ?? false; }
 function set_transient( $k, $v, $t = 0 ) { global $TRANS; $TRANS[ $k ] = $v; return true; }
 function delete_transient( $k ) { global $TRANS; unset( $TRANS[ $k ] ); }
+function get_site_transient( $k ) { return get_transient( $k ); }  // one store: the network-wide cache
+function set_site_transient( $k, $v, $t = 0 ) { return set_transient( $k, $v, $t ); }
+function delete_site_transient( $k ) { delete_transient( $k ); }
 function add_action() {}
 // A real filter chain (priority order, $reply passed along), so the order of
 // upgrader_pre_download callbacks can be tested.
@@ -132,8 +135,8 @@ require __DIR__ . '/../class-signet-client.php';
 
 /** is_active() needs a verified payload; overriding it isolates the branch under test. */
 class Signet_Probe extends Signet_Client {
-	public $active = true;
-	public function is_active() { return $this->active; }
+	public $active = true;  // null: the real check
+	public function is_active() { return null === $this->active ? parent::is_active() : $this->active; }
 }
 
 $failures = 0;
@@ -217,9 +220,13 @@ $p->inject_update( (object) array( 'response' => array(), 'no_update' => array()
 	'checked' => array( 'my-plugin/my-plugin.php' => '1.3.0' ) ) );
 check( 'force-check from a visitor -> still cached', 1 === count( $GOT ) );
 $CAN = true;
-$p->inject_update( (object) array( 'response' => array(), 'no_update' => array(),
-	'checked' => array( 'my-plugin/my-plugin.php' => '1.3.0' ) ) );
+$p = make( '1.2.0' );  // a new request: "Check again" reloads the page
+$t = (object) array( 'response' => array(), 'no_update' => array(), 'checked' => array( 'my-plugin/my-plugin.php' => '1.3.0' ) );
+$p->inject_update( $t );
 check( 'force-check from an admin -> checks again', 2 === count( $GOT ) );
+// WordPress saves the update list twice in that request; the second save asked again.
+$p->inject_update( $t );
+check( 'and asks only once in that request', 2 === count( $GOT ) );
 unset( $_GET['force-check'] );
 $OPTS  = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333' ) );
 $TRANS = array();
@@ -302,6 +309,27 @@ check( 'says it is not activated', str_contains( $html, 'Not activated' ) );
 echo "\nprovenance — absence must be ordinary, not an error\n";
 check( 'no file -> empty array', array() === $p->provenance() );
 check( 'masked_key empty when unlicensed', '' === $p->masked_key() );
+
+echo "\ndamaged option rows read as no licence, without a TypeError\n";
+foreach ( array(
+	'a serialized object' => (object) array( 'key' => 'AERY-11111-22222-33333' ),
+	'a non-string key'    => array( 'key' => array( 'AERY' ), 'license' => array() ),
+	'a string license'    => array( 'key' => 'AERY-11111-22222-33333', 'license' => 'oops' ),
+) as $what => $row ) {
+	$OPTS = array( 'signet_my-plugin' => $row );
+	$q    = new Signet_Client( array( 'product' => 'my-plugin', 'server' => 'https://s.test', 'public_key' => str_repeat( 'ab', 32 ),
+		'plugin_file' => '/plugins/my-plugin/my-plugin.php', 'version' => '1.2.0', 'name' => 'My Plugin', 'settings_page' => false ) );
+	try {
+		ob_start();
+		$q->render_settings_page();
+		ob_end_clean();
+		check( "$what -> no licence, page renders", null === $q->license() && false === $q->is_active() );
+	} catch ( Throwable $e ) {
+		ob_end_clean();
+		check( "$what -> no licence, page renders (" . get_class( $e ) . ')', false );
+	}
+}
+$OPTS = array();
 
 echo "\nconstruction — plugins load BEFORE pluggable.php\n";
 /*
@@ -515,6 +543,12 @@ $case( '404 non-string detail -> kept', 404, json_encode( array( 'detail' => arr
 $case( '404 detail differing in case -> kept', 404, json_encode( array( 'detail' => 'instance not activated' ) ), true, false );
 $case( '200 revoked -> removed', 200, json_encode( array( 'status' => 'revoked' ) ), false, true );
 $case( '200 refunded -> removed', 200, json_encode( array( 'status' => 'refunded' ) ), false, true );
+// 1.3.18: only a certain answer counts as answered, so a Refresh button can trust it.
+$case( '200 ok, verified -> kept, answered', 200, json_encode( array( 'status' => 'ok', 'license' => $genuine ) ), true, true );
+$case( '200 ok, unverifiable -> kept, not answered', 200,
+	json_encode( array( 'status' => 'ok', 'license' => array( 'payload' => array( 'product' => 'my-plugin' ), 'sig' => '00' ) ) ), true, false );
+$case( '200 not JSON (captive portal) -> not answered', 200, '<html>Sign in to Wi-Fi</html>', true, false );
+$case( '429 -> kept, not answered', 429, json_encode( array( 'detail' => 'Too many requests' ) ), true, false );
 // a network error is a WP_Error object, not an array: reading it as one is a fatal error
 $OPTS = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333', 'license' => $genuine ) );
 $HTTP = new WP_Error( 'http_request_failed', 'cURL error 28: timed out' );
@@ -606,6 +640,133 @@ check( 'the checksum does not skip the site binding', null === make( '1.2.0', $o
 $HOME   = 'https://mysite.com';
 $SERVED = 'https://mysite.com';
 $OPTS   = array();
+
+echo "\nsettings page with a stored key — masked, never in full\n";
+$OPTS = $row( $genuine );
+$p    = make( '1.2.0', $our_pub );
+ob_start();
+$p->render_settings_page();
+$html = ob_get_clean();
+check( 'active: the full key is nowhere on the page', ! str_contains( $html, 'AERY-11111-22222-33333' ) );
+check( 'active: the masked key is shown', str_contains( $html, esc_html( $p->masked_key() ) ) && '' !== $p->masked_key() );
+check( 'active: a Refresh button', str_contains( $html, 'value="refresh"' ) );
+$p->active = false;  // expired or invalid here: the activate form shows
+ob_start();
+$p->render_settings_page();
+$html = ob_get_clean();
+check( 'inactive: the box does not hold the full key', ! str_contains( $html, 'AERY-11111-22222-33333' ) && str_contains( $html, 'value=""' ) );
+$_POST  = array( 'signet_action' => 'activate', 'signet_key' => '', 'signet_email' => '' );
+$POSTED = array();
+$answer( array( 'license' => $genuine ) );
+ob_start();
+make( '1.2.0', $our_pub )->render_settings_page();
+ob_end_clean();
+check( 'an empty box activates the stored key', 'AERY-11111-22222-33333' === ( end( $POSTED )['license_key'] ?? '' ) );
+$_POST = array( 'signet_action' => 'refresh' );
+$answer( array( 'status' => 'ok', 'license' => $genuine ) );
+ob_start();
+make( '1.2.0', $our_pub )->render_settings_page();
+$html = ob_get_clean();
+check( 'Refresh reports a confirmed check', str_contains( $html, 'Checked with the license server' ) );
+$HTTP = new WP_Error( 'http_request_failed', 'timed out' );
+ob_start();
+make( '1.2.0', $our_pub )->render_settings_page();
+$html = ob_get_clean();
+check( 'Refresh says so when the server is unreachable', str_contains( $html, 'no clear answer' ) );
+$_POST = array();
+$OPTS  = array();
+
+echo "\nmultisite — updates follow a licensed site, not only the main one\n";
+function is_multisite() { return ! empty( $GLOBALS['MULTI'] ); }
+function get_current_blog_id() { return $GLOBALS['BLOG'] ?? 1; }
+function get_sites( $a = array() ) { $GLOBALS['SITES_ARGS'] = $a; return array_keys( $GLOBALS['BLOGS'] ); }
+function switch_to_blog( $id ) {
+	global $OPTS, $HOME, $SERVED, $BLOGS, $STACK, $BLOG;
+	$BLOGS[ $BLOG ] = array( $OPTS, $HOME );
+	$STACK[]        = $BLOG;
+	$BLOG           = $id;
+	list( $OPTS, $HOME ) = $BLOGS[ $id ];
+	$SERVED = $HOME;
+	return true;
+}
+function restore_current_blog() {
+	global $OPTS, $HOME, $SERVED, $BLOGS, $STACK, $BLOG;
+	$BLOGS[ $BLOG ] = array( $OPTS, $HOME );
+	$BLOG           = array_pop( $STACK );
+	list( $OPTS, $HOME ) = $BLOGS[ $BLOG ];
+	$SERVED = $HOME;
+	return true;
+}
+$shop  = $sign_payload( array( 'exp' => 4102444800, 'instance' => 'shop.mysite.com', 'product' => 'my-plugin' ), $ours );
+$MULTI = true;
+$BLOG  = 1;
+$STACK = array();
+$BLOGS = array(
+	1 => array( array(), 'https://mysite.com' ),  // the main site holds no licence
+	2 => array( array( 'signet_my-plugin' => array( 'key' => 'AERY-SHOP1-22222-33333', 'license' => $shop ) ), 'https://shop.mysite.com' ),
+);
+list( $OPTS, $HOME ) = $BLOGS[1];
+$SERVED    = $HOME;
+$TRANS     = array();
+$GOT       = array();
+$GOT_H     = array();
+$HTTP      = array( 'response' => array( 'code' => 200 ), 'body' => json_encode( array( 'latest' => '1.3.0', 'changelog' => '' ) ) );
+$p         = make( '1.2.0', $our_pub );
+$p->active = null;
+$f         = 'my-plugin/my-plugin.php';
+$t         = $p->inject_update( (object) array( 'response' => array(), 'no_update' => array() ) );
+check( 'unlicensed main site, licensed subsite -> offered', isset( $t->response[ $f ] ) );
+check( "and asks with the subsite's key and seat", 1 === count( $GOT ) && str_contains( $GOT[0], 'instance=shop.mysite.com' )
+	&& 'AERY-SHOP1-22222-33333' === ( $GOT_H[0]['X-License-Key'] ?? '' ) );
+check( 'and is back on the main site after', 1 === $BLOG && 'https://mysite.com' === $HOME && array() === $OPTS );
+$pkg      = $t->response[ $f ]->package ?? '';
+$DL       = array( array( 'response' => array( 'code' => 200 ), 'headers' => array(), 'body' => 'zip' ) );
+$DL_CALLS = array();
+$p->download_package( false, $pkg, null );
+check( "the download carries the subsite's key", str_contains( $pkg, 'instance=shop.mysite.com' )
+	&& 'AERY-SHOP1-22222-33333' === ( $DL_CALLS[0][1]['X-License-Key'] ?? '' ) );
+check( 'archived, spam and deleted sites are left out', 0 === ( $SITES_ARGS['archived'] ?? null )
+	&& 0 === ( $SITES_ARGS['spam'] ?? null ) && 0 === ( $SITES_ARGS['deleted'] ?? null ) );
+// A package URL cached for another seat: the download names the seat of the key it sends.
+$DL       = array( array( 'response' => array( 'code' => 200 ), 'headers' => array(), 'body' => 'zip' ) );
+$DL_CALLS = array();
+$p->download_package( false, str_replace( 'instance=shop.mysite.com', 'instance=gone.mysite.com', $pkg ), null );
+check( 'a stale seat in the package URL is replaced', str_contains( $DL_CALLS[0][0], 'instance=shop.mysite.com' )
+	&& ! str_contains( $DL_CALLS[0][0], 'gone.mysite.com' ) );
+// Two licensed subsites: the one whose updates ended loses to one that still gets them.
+$old   = $sign_payload( array( 'exp' => 4102444800, 'instance' => 'old.mysite.com', 'product' => 'my-plugin', 'updates_until' => 946684800 ), $ours );
+$BLOGS = array(
+	1 => array( array(), 'https://mysite.com' ),
+	2 => array( array( 'signet_my-plugin' => array( 'key' => 'AERY-OLD11-22222-33333', 'license' => $old ) ), 'https://old.mysite.com' ),
+	3 => array( array( 'signet_my-plugin' => array( 'key' => 'AERY-SHOP1-22222-33333', 'license' => $shop ) ), 'https://shop.mysite.com' ),
+);
+$TRANS     = array();
+$GOT       = array();
+$GOT_H     = array();
+$q         = make( '1.2.0', $our_pub );
+$q->active = null;
+$q->inject_update( (object) array( 'response' => array(), 'no_update' => array() ) );
+check( 'a licence that still gets updates wins over one whose updates ended',
+	'AERY-SHOP1-22222-33333' === ( $GOT_H[0]['X-License-Key'] ?? '' ) && 1 === $BLOG );
+// Deactivating clears the network-wide update answer.
+$TRANS = array( 'signet_upd_my-plugin_1.2.0' => 0 );
+$OPTS  = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333' ) );
+$HTTP  = array( 'response' => array( 'code' => 200 ), 'body' => '{}' );
+make( '1.2.0', $our_pub )->deactivate();
+check( 'deactivate clears the cached update answer', ! isset( $TRANS['signet_upd_my-plugin_1.2.0'] ) );
+$OPTS  = array();
+$BLOGS[2][0] = array();
+$BLOGS[3][0] = array();  // no site licensed anywhere: nothing offered
+$TRANS       = array();
+$q           = make( '1.2.0', $our_pub );
+$q->active   = null;
+$t           = $q->inject_update( (object) array( 'response' => array(), 'no_update' => array() ) );
+check( 'no licensed site in the network -> not offered', ! isset( $t->response[ $f ] ) && ! isset( $t->no_update[ $f ] ) );
+$MULTI  = false;
+$OPTS   = array();
+$TRANS  = array();
+$HOME   = 'https://mysite.com';
+$SERVED = 'https://mysite.com';
 
 echo "\ntranslation — a variable domain is invisible to extraction\n";
 $src = file_get_contents( __DIR__ . '/../class-signet-client.php' );
