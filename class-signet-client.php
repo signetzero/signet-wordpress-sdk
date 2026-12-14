@@ -45,7 +45,7 @@ class Signet_Client {
 	 * left some copies behind. A constant makes "which copies are stale?" a grep
 	 * instead of a diff.
 	 */
-	const SDK_VERSION = '1.3.16';
+	const SDK_VERSION = '1.3.17';
 
 	private $cfg;
 	private $option;
@@ -227,7 +227,22 @@ class Signet_Client {
 
 		$payload = null;
 
-		if ( self::verify_signed( $lic, $this->cfg['public_key'] ) ) {
+		/*
+		 * Without ext-sodium, WordPress verifies through sodium_compat, which
+		 * costs 40 to 80 ms on every page load. A row that already passed the
+		 * full check carries a keyed checksum of itself, and a matching
+		 * checksum stands in for the signature. Anything else (a new row, a
+		 * renewal, changed salts, a hand edit) is verified in full once and,
+		 * if genuine, gets a fresh checksum.
+		 */
+		$mac   = $this->license_mac( $lic );
+		$known = '' !== $mac && isset( $state['mac'] ) && is_string( $state['mac'] ) && hash_equals( $mac, $state['mac'] );
+
+		if ( $known || self::verify_signed( $lic, $this->cfg['public_key'] ) ) {
+			if ( ! $known && '' !== $mac ) {
+				$state['mac'] = $mac;
+				update_option( $this->option, $state, false );
+			}
 			$p = $lic['payload'];
 
 			if ( $p['product'] === $this->cfg['product'] && $this->is_here( $p['instance'] ) ) {
@@ -241,6 +256,32 @@ class Signet_Client {
 		);
 
 		return $payload;
+	}
+
+	/**
+	 * HMAC of the stored licence row and the public key, or '' when this site
+	 * has no secret to key it with (then every request verifies in full).
+	 *
+	 * The constants are read directly, never through wp_salt(): when they are
+	 * missing or placeholders, wp_salt() falls back to a random salt saved in
+	 * the options table, and anyone able to edit the licence row could read
+	 * that salt and forge the checksum. wp-config.php is out of their reach.
+	 *
+	 * @param array $lic Stored licence row.
+	 * @return string
+	 */
+	private function license_mac( $lic ) {
+		foreach ( array( 'AUTH_KEY', 'SECURE_AUTH_SALT' ) as $name ) {
+			$v = defined( $name ) ? constant( $name ) : '';
+			if ( ! is_string( $v ) || strlen( $v ) < 32 || false !== strpos( $v, 'put your unique phrase here' ) ) {
+				return '';
+			}
+		}
+		$json = wp_json_encode( $lic );
+		if ( ! is_string( $json ) ) {
+			return '';
+		}
+		return hash_hmac( 'sha256', 'signet-license|' . $this->cfg['public_key'] . '|' . $json, AUTH_KEY . SECURE_AUTH_SALT );
 	}
 
 	public function is_active() {

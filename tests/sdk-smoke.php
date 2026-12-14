@@ -564,6 +564,49 @@ $HOME   = 'https://mysite.com';
 $SERVED = 'https://mysite.com';
 $OPTS   = array();
 
+echo "\nverified-row cache — the signature is skipped only for a row this site already checked\n";
+$row = function ( $lic, $mac = null ) {
+	$s = array( 'key' => 'AERY-11111-22222-33333', 'license' => $lic );
+	if ( null !== $mac ) {
+		$s['mac'] = $mac;
+	}
+	return array( 'signet_my-plugin' => $s );
+};
+// No AUTH_KEY yet: no cache, every read verifies in full, nothing extra stored.
+$OPTS = $row( $genuine );
+check( 'without salts a genuine row still unlocks', null !== make( '1.2.0', $our_pub )->license() );
+check( 'and no checksum is stored', ! isset( $OPTS['signet_my-plugin']['mac'] ) );
+define( 'AUTH_KEY', str_repeat( 'k', 64 ) );
+define( 'SECURE_AUTH_SALT', str_repeat( 's', 64 ) );
+$mac_of = function ( $lic ) use ( $our_pub ) {
+	return hash_hmac( 'sha256', 'signet-license|' . $our_pub . '|' . json_encode( $lic ), AUTH_KEY . SECURE_AUTH_SALT );
+};
+$OPTS = $row( $genuine );
+check( 'a genuine row unlocks on its first read', null !== make( '1.2.0', $our_pub )->license() );
+check( 'and gets its checksum', $mac_of( $genuine ) === ( $OPTS['signet_my-plugin']['mac'] ?? '' ) );
+check( 'the next request unlocks from the checksum', null !== make( '1.2.0', $our_pub )->license() );
+// Proof the cache path is taken: a row whose signature fails unlocks when its
+// checksum matches, which only someone holding wp-config.php's salts can make.
+$OPTS = $row( $forged, $mac_of( $forged ) );
+check( 'a matching checksum stands in for the signature', null !== make( '1.2.0', $our_pub )->license() );
+$OPTS = $row( $forged, $mac_of( $genuine ) );
+check( 'a forged row with a copied checksum stays locked', null === make( '1.2.0', $our_pub )->license() );
+check( 'and nothing is rewritten', $mac_of( $genuine ) === $OPTS['signet_my-plugin']['mac'] );
+$edited = $genuine;
+$edited['payload']['exp'] = 4102444801;
+$OPTS = $row( $edited, $mac_of( $genuine ) );
+check( 'an edited row is verified in full and stays locked', null === make( '1.2.0', $our_pub )->license() );
+$OPTS = $row( $genuine, str_repeat( '0', 64 ) );
+check( 'a stale checksum on a genuine row is replaced', null !== make( '1.2.0', $our_pub )->license()
+	&& $mac_of( $genuine ) === $OPTS['signet_my-plugin']['mac'] );
+$HOME   = 'https://staging.mysite.com';
+$SERVED = 'https://staging.mysite.com';
+$OPTS   = $row( $genuine, $mac_of( $genuine ) );
+check( 'the checksum does not skip the site binding', null === make( '1.2.0', $our_pub )->license() );
+$HOME   = 'https://mysite.com';
+$SERVED = 'https://mysite.com';
+$OPTS   = array();
+
 echo "\ntranslation — a variable domain is invisible to extraction\n";
 $src = file_get_contents( __DIR__ . '/../class-signet-client.php' );
 // WP-CLI and xgettext only see literal domains. When this was
