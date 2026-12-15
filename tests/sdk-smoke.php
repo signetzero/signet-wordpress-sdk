@@ -600,24 +600,28 @@ $OPTS   = array();
 
 echo "\nverified-row cache — the signature is skipped only for a row this site already checked\n";
 $row = function ( $lic, $mac = null ) {
-	$s = array( 'key' => 'AERY-11111-22222-33333', 'license' => $lic );
+	$o = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333', 'license' => $lic ) );
 	if ( null !== $mac ) {
-		$s['mac'] = $mac;
+		$o['signet_my-plugin_mac'] = $mac;  // its own option since 1.3.19
 	}
-	return array( 'signet_my-plugin' => $s );
+	return $o;
 };
 // No AUTH_KEY yet: no cache, every read verifies in full, nothing extra stored.
 $OPTS = $row( $genuine );
 check( 'without salts a genuine row still unlocks', null !== make( '1.2.0', $our_pub )->license() );
-check( 'and no checksum is stored', ! isset( $OPTS['signet_my-plugin']['mac'] ) );
+check( 'and no checksum is stored', ! isset( $OPTS['signet_my-plugin_mac'] ) );
 define( 'AUTH_KEY', str_repeat( 'k', 64 ) );
 define( 'SECURE_AUTH_SALT', str_repeat( 's', 64 ) );
 $mac_of = function ( $lic ) use ( $our_pub ) {
 	return hash_hmac( 'sha256', 'signet-license|' . $our_pub . '|' . json_encode( $lic ), AUTH_KEY . SECURE_AUTH_SALT );
 };
-$OPTS = $row( $genuine );
+$OPTS   = $row( $genuine );
+$before = $OPTS['signet_my-plugin'];
 check( 'a genuine row unlocks on its first read', null !== make( '1.2.0', $our_pub )->license() );
-check( 'and gets its checksum', $mac_of( $genuine ) === ( $OPTS['signet_my-plugin']['mac'] ?? '' ) );
+check( 'and gets its checksum', $mac_of( $genuine ) === ( $OPTS['signet_my-plugin_mac'] ?? '' ) );
+// 1.3.17 wrote the whole row back from a read, which could undo an activation or a
+// deactivation that landed meanwhile. A read now never writes the licence row.
+check( 'a read never rewrites the licence row', $before === $OPTS['signet_my-plugin'] );
 check( 'the next request unlocks from the checksum', null !== make( '1.2.0', $our_pub )->license() );
 // Proof the cache path is taken: a row whose signature fails unlocks when its
 // checksum matches, which only someone holding wp-config.php's salts can make.
@@ -625,21 +629,53 @@ $OPTS = $row( $forged, $mac_of( $forged ) );
 check( 'a matching checksum stands in for the signature', null !== make( '1.2.0', $our_pub )->license() );
 $OPTS = $row( $forged, $mac_of( $genuine ) );
 check( 'a forged row with a copied checksum stays locked', null === make( '1.2.0', $our_pub )->license() );
-check( 'and nothing is rewritten', $mac_of( $genuine ) === $OPTS['signet_my-plugin']['mac'] );
+check( 'and nothing is rewritten', $mac_of( $genuine ) === $OPTS['signet_my-plugin_mac'] );
 $edited = $genuine;
 $edited['payload']['exp'] = 4102444801;
 $OPTS = $row( $edited, $mac_of( $genuine ) );
 check( 'an edited row is verified in full and stays locked', null === make( '1.2.0', $our_pub )->license() );
 $OPTS = $row( $genuine, str_repeat( '0', 64 ) );
 check( 'a stale checksum on a genuine row is replaced', null !== make( '1.2.0', $our_pub )->license()
-	&& $mac_of( $genuine ) === $OPTS['signet_my-plugin']['mac'] );
+	&& $mac_of( $genuine ) === $OPTS['signet_my-plugin_mac'] );
 $HOME   = 'https://staging.mysite.com';
 $SERVED = 'https://staging.mysite.com';
 $OPTS   = $row( $genuine, $mac_of( $genuine ) );
 check( 'the checksum does not skip the site binding', null === make( '1.2.0', $our_pub )->license() );
+$OPTS = $row( $genuine );
+make( '1.2.0', $our_pub )->license();
+check( "another site's genuine row gets no checksum", ! isset( $OPTS['signet_my-plugin_mac'] ) );
 $HOME   = 'https://mysite.com';
 $SERVED = 'https://mysite.com';
-$OPTS   = array();
+// The server signs afresh on every re-check; the answer revalidate() just verified is
+// remembered, so the next page view does not verify it again.
+$resigned = $sign_payload( array( 'exp' => 4102444800, 'instance' => 'mysite.com', 'product' => 'my-plugin', 'issued_at' => 2 ), $ours );
+$OPTS     = $row( $genuine, $mac_of( $genuine ) );
+$http( 200, json_encode( array( 'status' => 'ok', 'license' => $resigned ) ) );
+make( '1.2.0', $our_pub )->revalidate();
+check( 'revalidate remembers the re-signed licence', $mac_of( $resigned ) === ( $OPTS['signet_my-plugin_mac'] ?? '' )
+	&& ! isset( $OPTS['signet_my-plugin']['mac'] ) );
+$OPTS = array();
+$http( 200, json_encode( array( 'license' => $genuine ) ) );
+make( '1.2.0', $our_pub )->activate( 'AERY-11111-22222-33333' );
+check( 'activate remembers the licence it verified', $mac_of( $genuine ) === ( $OPTS['signet_my-plugin_mac'] ?? '' ) );
+$http( 200, '{}' );
+make( '1.2.0', $our_pub )->deactivate();
+check( 'deactivate removes the checksum too', ! isset( $OPTS['signet_my-plugin_mac'] ) && ! isset( $OPTS['signet_my-plugin'] ) );
+// A client built without 'version' (an uninstall routine) deactivates without a warning.
+$warned = false;
+set_error_handler( function () use ( &$warned ) { $warned = true; return true; } );
+( new Signet_Client( array( 'product' => 'my-plugin', 'server' => 'https://s.test', 'public_key' => $our_pub, 'settings_page' => false ) ) )->deactivate();
+restore_error_handler();
+check( 'deactivate works on a client built without a version', ! $warned );
+// A key whose licence dropped still asks for the package, so the update screen shows
+// the server's reason instead of WordPress's bare "Download failed."
+$OPTS     = array( 'signet_my-plugin' => array( 'key' => 'AERY-11111-22222-33333' ) );
+$DL       = array( array( 'response' => array( 'code' => 403 ), 'headers' => array(), 'body' => json_encode( array( 'detail' => 'License expired' ) ) ) );
+$DL_CALLS = array();
+$got      = make( '1.2.0', $our_pub )->download_package( false, 'https://s.test/v1/update/download?product=my-plugin&instance=mysite.com', null );
+check( 'a dropped licence still downloads with its key', 'AERY-11111-22222-33333' === ( $DL_CALLS[0][1]['X-License-Key'] ?? '' ) );
+check( "and shows the server's reason", is_wp_error( $got ) && 'License expired' === $got->get_error_data() );
+$OPTS = array();
 
 echo "\nsettings page with a stored key — masked, never in full\n";
 $OPTS = $row( $genuine );

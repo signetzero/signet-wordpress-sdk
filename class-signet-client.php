@@ -45,7 +45,7 @@ class Signet_Client {
 	 * left some copies behind. A constant makes "which copies are stale?" a grep
 	 * instead of a diff.
 	 */
-	const SDK_VERSION = '1.3.18';
+	const SDK_VERSION = '1.3.19';
 
 	private $cfg;
 	private $option;
@@ -67,6 +67,7 @@ class Signet_Client {
 		$this->cfg    = $cfg + array(
 			'channel'       => 'stable',
 			'settings_page' => true,
+			'version'       => '',
 			'name'          => $cfg['product'],
 		);
 		$this->option = 'signet_' . $cfg['product'];
@@ -263,20 +264,25 @@ class Signet_Client {
 		 * full check carries a keyed checksum of itself, and a matching
 		 * checksum stands in for the signature. Anything else (a new row, a
 		 * renewal, changed salts, a hand edit) is verified in full once and,
-		 * if genuine, gets a fresh checksum.
+		 * if genuine and ours, gets a fresh checksum.
+		 *
+		 * The checksum lives in its own option, never in the licence row: a
+		 * read that rewrote the row could overwrite an activation, a re-check
+		 * or a deactivation that landed during its signature check (1.3.17 and
+		 * 1.3.18 did). A stale checksum only costs one more full check.
 		 */
 		$mac   = $this->license_mac( $lic );
-		$known = '' !== $mac && isset( $state['mac'] ) && is_string( $state['mac'] ) && hash_equals( $mac, $state['mac'] );
+		$saved = get_option( $this->option . '_mac', '' );
+		$known = '' !== $mac && is_string( $saved ) && hash_equals( $mac, $saved );
 
 		if ( $known || self::verify_signed( $lic, $this->cfg['public_key'] ) ) {
-			if ( ! $known && '' !== $mac ) {
-				$state['mac'] = $mac;
-				update_option( $this->option, $state, false );
-			}
 			$p = $lic['payload'];
 
 			if ( $p['product'] === $this->cfg['product'] && $this->is_here( $p['instance'] ) ) {
 				$payload = $p;
+				if ( ! $known ) {
+					$this->remember( $mac );
+				}
 			}
 		}
 
@@ -286,6 +292,13 @@ class Signet_Client {
 		);
 
 		return $payload;
+	}
+
+	/** Saves the checksum of a licence row that passed the full check (no-op without salts). */
+	private function remember( $mac ) {
+		if ( '' !== $mac ) {
+			update_option( $this->option . '_mac', $mac, true );  // small, read on every page: autoloaded
+		}
 	}
 
 	/**
@@ -444,6 +457,7 @@ class Signet_Client {
 			),
 			false
 		);
+		$this->remember( $this->license_mac( $r['json']['license'] ) );
 		delete_site_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
 		$this->forget();
 		$this->schedule();
@@ -457,6 +471,7 @@ class Signet_Client {
 			$this->api( '/v1/deactivate', $this->req_body( $state['key'], $this->stored_email() ) );
 		}
 		delete_option( $this->option );
+		delete_option( $this->option . '_mac' );
 		wp_clear_scheduled_hook( $this->hook );
 		delete_site_transient( 'signet_upd_' . $this->cfg['product'] . '_' . $this->cfg['version'] );
 		$this->forget();
@@ -601,7 +616,11 @@ class Signet_Client {
 			if ( isset( $r['json']['license'] ) && is_array( $r['json']['license'] )
 				&& self::verify_signed( $r['json']['license'], $this->cfg['public_key'] ) ) {
 				$state['license'] = $r['json']['license']; // picks up renewals / tier changes
+				unset( $state['mac'] );                     // 1.3.17 and 1.3.18 kept it in the row
 				update_option( $this->option, $state, false );
+				// The server signs afresh on every re-check (a new issued_at); this answer was
+				// just verified in full, so the next page view need not verify it again.
+				$this->remember( $this->license_mac( $state['license'] ) );
 			} else {
 				$this->schedule( 6 * HOUR_IN_SECONDS ); // an "ok" without a licence we can verify is no answer
 				return false;
@@ -676,7 +695,16 @@ class Signet_Client {
 	 */
 	public function download_package( $reply, $package, $upgrader = null ) {
 		$ours = $this->cfg['server'] . '/v1/update/download?product=' . $this->cfg['product'] . '&';
-		$id   = false !== $reply || ! is_string( $package ) || 0 !== strpos( $package, $ours ) ? null : $this->update_identity();
+		if ( false !== $reply || ! is_string( $package ) || 0 !== strpos( $package, $ours ) ) {
+			return $reply;
+		}
+		$id    = $this->update_identity();
+		$state = $this->state();
+		if ( ! $id && ! empty( $state['key'] ) ) {
+			// No active licence, but a key: ask anyway, so the update screen shows the
+			// server's reason (expired, refunded) instead of WordPress's bare "Download failed."
+			$id = array( 'key' => $state['key'], 'seat' => $this->seat() );
+		}
 		if ( ! $id ) {
 			return $reply;
 		}
